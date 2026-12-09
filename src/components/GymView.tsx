@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -613,6 +613,10 @@ export default function GymView({ season = '2026/2027', selectedTeam, teams = []
 
   const [openMicrocycles, setOpenMicrocycles] = useState<Record<number, boolean>>({ 1: true });
   const [openMacrocycles, setOpenMacrocycles] = useState<Record<number, boolean>>({ 1: true });
+  const [showIndividualPdfModal, setShowIndividualPdfModal] = useState(false);
+  const [pdfExportMacro, setPdfExportMacro] = useState<number>(1);
+  const [pdfExportMicros, setPdfExportMicros] = useState<number[]>([1]);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [activationExercises, setActivationExercises] = useState<SessionExerciseItem[]>([]);
   const [mainBlockExercises, setMainBlockExercises] = useState<SessionExerciseItem[]>([]);
   const [showAddPicker, setShowAddPicker] = useState<'activation' | 'main' | null>(null);
@@ -706,6 +710,106 @@ export default function GymView({ season = '2026/2027', selectedTeam, teams = []
   // RPE logs state from Supabase
   const [rpeLogs, setRpeLogs] = useState<GymSessionLog[]>([]);
   const [viewingSession, setViewingSession] = useState<GymSessionLog | null>(null);
+
+  const isIndividualSessionInMacrocycle = (log: GymSessionLog, macroNum: number): boolean => {
+    if (!log.macrocycle) return macroNum === 1;
+    const raw = normalizeStringForMatch(log.macrocycle);
+    const numbers = raw.match(/\d+/g);
+    if (numbers && numbers.length > 0) {
+      return numbers.some(n => parseInt(n, 10) === macroNum);
+    }
+    return false;
+  };
+
+  const isIndividualSessionInMicrocycle = (log: GymSessionLog, mcNum: number): boolean => {
+    if (!log.microcycle) return mcNum === 1;
+    const raw = log.microcycle.toUpperCase().trim();
+    const match = raw.match(/\d+/);
+    if (match) {
+      return parseInt(match[0], 10) === mcNum;
+    }
+    return false;
+  };
+
+  const selectedPlayerIndividualLogs = useMemo(() => {
+    if (!selectedPlayerForGym) return [];
+    const normSelId = String(selectedPlayerForGym.id || '').trim();
+    const selFullName = selectedPlayerForGym.nombre ? `${selectedPlayerForGym.nombre} ${selectedPlayerForGym.apellidos || ''}` : selectedPlayerForGym.name;
+    const selInvName = selectedPlayerForGym.apellidos ? `${selectedPlayerForGym.apellidos} ${selectedPlayerForGym.nombre || ''}` : selectedPlayerForGym.name;
+
+    return rpeLogs.filter(log => {
+      // Strictly exclude group sessions
+      if (log.sessionType === 'group') return false;
+
+      // Also ensure it's not a group session with multiple participants or group name
+      const pNameLower = (log.playerName || '').toLowerCase();
+      if (pNameLower.includes('plantilla completa') || pNameLower.includes('equipo principal')) {
+        return false;
+      }
+
+      // 1. Match by ID
+      if (log.playerId && String(log.playerId).trim() === normSelId) return true;
+
+      // 2. Match by targetPlayerIds if saved in details
+      if (log.details) {
+        try {
+          const parsed = typeof log.details === 'string' ? JSON.parse(log.details) : log.details;
+          if (parsed?.targetPlayerIds && Array.isArray(parsed.targetPlayerIds)) {
+            if (parsed.targetPlayerIds.map(String).includes(normSelId)) return true;
+          }
+        } catch (e) {}
+      }
+
+      // 3. Match by Player Name
+      const logPlayerName = (log.playerName || '').trim();
+      if (logPlayerName && logPlayerName.toLowerCase() !== 'jugadora' && logPlayerName.toLowerCase() !== 'grupo') {
+        if (
+          isPlayerNameMatching(selectedPlayerForGym.name, logPlayerName) ||
+          isPlayerNameMatching(selectedPlayerForGym.nombre, logPlayerName) ||
+          isPlayerNameMatching(selFullName, logPlayerName) ||
+          isPlayerNameMatching(selInvName, logPlayerName)
+        ) {
+          return true;
+        }
+      }
+
+      // 4. Match if participating players list includes this player
+      if (log.participatingPlayers && log.participatingPlayers.length > 0) {
+        const isPlayerInParticipants = log.participatingPlayers.some(partName => {
+          return isPlayerNameMatching(selectedPlayerForGym.name, partName) ||
+                 isPlayerNameMatching(selectedPlayerForGym.nombre, partName) ||
+                 isPlayerNameMatching(selFullName, partName) ||
+                 isPlayerNameMatching(selInvName, partName);
+        });
+        if (isPlayerInParticipants) return true;
+      }
+
+      return false;
+    });
+  }, [rpeLogs, selectedPlayerForGym]);
+
+  const matchingIndividualPdfSessions = useMemo(() => {
+    if (pdfExportMicros.length === 0) return [];
+    return selectedPlayerIndividualLogs
+      .filter(
+        log =>
+          isIndividualSessionInMacrocycle(log, pdfExportMacro) &&
+          pdfExportMicros.some(mc => isIndividualSessionInMicrocycle(log, mc))
+      )
+      .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+  }, [selectedPlayerIndividualLogs, pdfExportMacro, pdfExportMicros]);
+
+  const openIndividualPdfModal = (initialMacro: number) => {
+    const macroLogs = selectedPlayerIndividualLogs.filter(log =>
+      isIndividualSessionInMacrocycle(log, initialMacro)
+    );
+    const firstMicroWithLogs = Array.from({ length: 40 }, (_, i) => i + 1).find(mc =>
+      macroLogs.some(log => isIndividualSessionInMicrocycle(log, mc))
+    );
+    setPdfExportMacro(initialMacro);
+    setPdfExportMicros(firstMicroWithLogs ? [firstMicroWithLogs] : []);
+    setShowIndividualPdfModal(true);
+  };
 
   const handleOpenEditSessionModal = (log: GymSessionLog) => {
     setEditingSessionId(log.id || null);
@@ -2361,60 +2465,7 @@ export default function GymView({ season = '2026/2027', selectedTeam, teams = []
                   </h4>
 
                   {(() => {
-                    const normSelId = String(selectedPlayerForGym.id || '').trim();
-                    const selFullName = selectedPlayerForGym.nombre ? `${selectedPlayerForGym.nombre} ${selectedPlayerForGym.apellidos || ''}` : selectedPlayerForGym.name;
-                    const selInvName = selectedPlayerForGym.apellidos ? `${selectedPlayerForGym.apellidos} ${selectedPlayerForGym.nombre || ''}` : selectedPlayerForGym.name;
-
-                    const playerLogs = rpeLogs.filter(log => {
-                      // Strictly exclude group sessions
-                      if (log.sessionType === 'group') return false;
-
-                      // Also ensure it's not a group session with multiple participants or group name
-                      const pNameLower = (log.playerName || '').toLowerCase();
-                      if (pNameLower.includes('plantilla completa') || pNameLower.includes('equipo principal')) {
-                        return false;
-                      }
-
-                      // 1. Match by ID
-                      if (log.playerId && String(log.playerId).trim() === normSelId) return true;
-                      
-                      // 2. Match by targetPlayerIds if saved in details
-                      if (log.details) {
-                        try {
-                          const parsed = typeof log.details === 'string' ? JSON.parse(log.details) : log.details;
-                          if (parsed?.targetPlayerIds && Array.isArray(parsed.targetPlayerIds)) {
-                            if (parsed.targetPlayerIds.map(String).includes(normSelId)) return true;
-                          }
-                        } catch (e) {}
-                      }
-
-                      // 3. Match by Player Name
-                      const logPlayerName = (log.playerName || '').trim();
-                      if (logPlayerName && logPlayerName.toLowerCase() !== 'jugadora' && logPlayerName.toLowerCase() !== 'grupo') {
-                        if (
-                          isPlayerNameMatching(selectedPlayerForGym.name, logPlayerName) ||
-                          isPlayerNameMatching(selectedPlayerForGym.nombre, logPlayerName) ||
-                          isPlayerNameMatching(selFullName, logPlayerName) ||
-                          isPlayerNameMatching(selInvName, logPlayerName)
-                        ) {
-                          return true;
-                        }
-                      }
-
-                      // 4. Match if participating players list includes this player
-                      if (log.participatingPlayers && log.participatingPlayers.length > 0) {
-                        const isPlayerInParticipants = log.participatingPlayers.some(partName => {
-                          return isPlayerNameMatching(selectedPlayerForGym.name, partName) ||
-                                 isPlayerNameMatching(selectedPlayerForGym.nombre, partName) ||
-                                 isPlayerNameMatching(selFullName, partName) ||
-                                 isPlayerNameMatching(selInvName, partName);
-                        });
-                        if (isPlayerInParticipants) return true;
-                      }
-
-                      return false;
-                    });
-
+                    const playerLogs = selectedPlayerIndividualLogs;
                     const pName = selectedPlayerForGym.nombre ? `${selectedPlayerForGym.nombre} ${selectedPlayerForGym.apellidos || ''}`.trim() : selectedPlayerForGym.name;
 
                     if (playerLogs.length === 0) {
@@ -2425,27 +2476,6 @@ export default function GymView({ season = '2026/2027', selectedTeam, teams = []
                       );
                     }
 
-                    // Group by Macrocycle
-                    const isSessionInMacrocycle = (log: GymSessionLog, macroNum: number): boolean => {
-                      if (!log.macrocycle) return macroNum === 1;
-                      const raw = normalizeStringForMatch(log.macrocycle);
-                      if (
-                        raw.includes(`macrociclo ${macroNum}`) ||
-                        raw.includes(`macrociclo${macroNum}`) ||
-                        raw.includes(`macro ${macroNum}`) ||
-                        raw.includes(`macro${macroNum}`) ||
-                        raw.includes(`m${macroNum}`) ||
-                        raw === String(macroNum)
-                      ) {
-                        return true;
-                      }
-                      const numbers = raw.match(/\d+/g);
-                      if (numbers && numbers.includes(String(macroNum))) {
-                        return true;
-                      }
-                      return false;
-                    };
-
                     const toggleMacrocycle = (macroNum: number | string) => {
                       setOpenMacrocycles(prev => ({
                         ...prev,
@@ -2455,14 +2485,14 @@ export default function GymView({ season = '2026/2027', selectedTeam, teams = []
 
                     // Sessions that don't match Macro 1-10
                     const unassignedLogs = playerLogs.filter(log => {
-                      return !Array.from({ length: 10 }, (_, i) => i + 1).some(mNum => isSessionInMacrocycle(log, mNum));
+                      return !Array.from({ length: 10 }, (_, i) => i + 1).some(mNum => isIndividualSessionInMacrocycle(log, mNum));
                     });
 
                     return (
                       <div className="space-y-3">
                         {Array.from({ length: 10 }, (_, i) => i + 1).map((macroNum) => {
                           const macroLogs = playerLogs
-                            .filter(log => isSessionInMacrocycle(log, macroNum))
+                            .filter(log => isIndividualSessionInMacrocycle(log, macroNum))
                             .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
                           if (macroLogs.length === 0) return null;
                           
@@ -2485,11 +2515,13 @@ export default function GymView({ season = '2026/2027', selectedTeam, teams = []
 
                                 <div className="flex items-center gap-2">
                                   <button
+                                    type="button"
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                      exportSessionsToPDF(macroLogs, `MACROCICLO ${macroNum}`);
+                                      openIndividualPdfModal(macroNum);
                                     }}
                                     className="px-3 py-1 bg-white hover:bg-sky-500 hover:text-white text-sky-600 font-bold text-[10px] rounded-lg border border-sky-200 shadow-xs transition-all flex items-center gap-1.5 cursor-pointer"
+                                    title="Seleccionar Macrociclo y Microciclo para descargar PDF"
                                   >
                                     <Download className="w-3 h-3" />
                                     Descargar PDF
@@ -5003,6 +5035,268 @@ export default function GymView({ season = '2026/2027', selectedTeam, teams = []
           </div>
         </div>
       )}
+
+      {/* MODAL DESCARGAR PDF POR MACROCICLO Y MICROCICLO (INDIVIDUAL) */}
+      <AnimatePresence>
+        {showIndividualPdfModal && selectedPlayerForGym && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 12 }}
+              className="bg-white rounded-3xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 space-y-5"
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 pb-4">
+                <div className="flex items-center gap-3">
+                  <div className="p-2.5 bg-sky-50 text-sky-600 rounded-2xl border border-sky-100">
+                    <Download className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-black text-slate-900 uppercase tracking-wide">
+                      Descargar Sesiones en PDF
+                    </h3>
+                    <p className="text-xs text-slate-500 font-medium">
+                      {selectedPlayerForGym.nombre
+                        ? `${selectedPlayerForGym.nombre} ${selectedPlayerForGym.apellidos || ''}`.trim()
+                        : selectedPlayerForGym.name}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowIndividualPdfModal(false)}
+                  className="p-1.5 text-slate-400 hover:text-slate-600 rounded-xl hover:bg-slate-100 transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="space-y-4">
+                <div className="space-y-1.5">
+                  <label className="flex items-center gap-1.5 text-[11px] font-black text-slate-700 uppercase tracking-wider">
+                    <Layers className="w-3.5 h-3.5 text-indigo-500" />
+                    Macrociclo
+                  </label>
+                  <select
+                    value={pdfExportMacro}
+                    onChange={(e) => {
+                      const nextMacro = Number(e.target.value);
+                      setPdfExportMacro(nextMacro);
+                      const nextMacroLogs = selectedPlayerIndividualLogs.filter(log =>
+                        isIndividualSessionInMacrocycle(log, nextMacro)
+                      );
+                      const validSelected = pdfExportMicros.filter(mc =>
+                        nextMacroLogs.some(log => isIndividualSessionInMicrocycle(log, mc))
+                      );
+                      if (validSelected.length > 0) {
+                        setPdfExportMicros(validSelected);
+                      } else {
+                        const firstMicro = Array.from({ length: 40 }, (_, i) => i + 1).find(mc =>
+                          nextMacroLogs.some(log => isIndividualSessionInMicrocycle(log, mc))
+                        );
+                        setPdfExportMicros(firstMicro ? [firstMicro] : []);
+                      }
+                    }}
+                    className="w-full bg-slate-50 border border-slate-200 text-slate-900 text-xs font-extrabold rounded-xl px-3 py-2.5 focus:ring-2 focus:ring-sky-500 focus:border-sky-500 outline-none cursor-pointer uppercase"
+                  >
+                    {Array.from({ length: 10 }, (_, i) => i + 1).map(mNum => {
+                      const count = selectedPlayerIndividualLogs.filter(log =>
+                        isIndividualSessionInMacrocycle(log, mNum)
+                      ).length;
+                      return (
+                        <option key={mNum} value={mNum}>
+                          MACROCICLO {mNum} ({count})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                {(() => {
+                  const macroLogs = selectedPlayerIndividualLogs.filter(log =>
+                    isIndividualSessionInMacrocycle(log, pdfExportMacro)
+                  );
+                  const availableMicros = Array.from({ length: 40 }, (_, i) => i + 1)
+                    .map(mcNum => ({
+                      mcNum,
+                      count: macroLogs.filter(log => isIndividualSessionInMicrocycle(log, mcNum)).length
+                    }))
+                    .filter(item => item.count > 0);
+
+                  const allSelected =
+                    availableMicros.length > 0 &&
+                    availableMicros.every(item => pdfExportMicros.includes(item.mcNum));
+
+                  return (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="flex items-center gap-1.5 text-[11px] font-black text-slate-700 uppercase tracking-wider">
+                          <Activity className="w-3.5 h-3.5 text-amber-500" />
+                          Microciclos ({pdfExportMicros.length} seleccionados)
+                        </label>
+                        {availableMicros.length > 0 && (
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (allSelected) {
+                                  setPdfExportMicros([]);
+                                } else {
+                                  setPdfExportMicros(availableMicros.map(item => item.mcNum));
+                                }
+                              }}
+                              className="text-[10px] font-bold text-sky-600 hover:text-sky-700 cursor-pointer"
+                            >
+                              {allSelected ? 'Deseleccionar todos' : 'Seleccionar todos'}
+                            </button>
+                            {pdfExportMicros.length > 0 && !allSelected && (
+                              <button
+                                type="button"
+                                onClick={() => setPdfExportMicros([])}
+                                className="text-[10px] font-bold text-slate-400 hover:text-slate-600 cursor-pointer"
+                              >
+                                Limpiar
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {availableMicros.length === 0 ? (
+                        <p className="text-xs text-slate-400 italic py-3 text-center bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                          No hay microciclos con sesiones en MACROCICLO {pdfExportMacro}.
+                        </p>
+                      ) : (
+                        <div className="max-h-36 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 gap-2 p-2.5 bg-slate-50 border border-slate-200 rounded-2xl">
+                          {availableMicros.map(({ mcNum, count }) => {
+                            const isChecked = pdfExportMicros.includes(mcNum);
+                            return (
+                              <button
+                                key={mcNum}
+                                type="button"
+                                onClick={() => {
+                                  setPdfExportMicros(prev =>
+                                    prev.includes(mcNum)
+                                      ? prev.filter(m => m !== mcNum)
+                                      : [...prev, mcNum].sort((a, b) => a - b)
+                                  );
+                                }}
+                                className={`flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-xl border text-[11px] font-bold transition-all cursor-pointer ${
+                                  isChecked
+                                    ? 'bg-sky-50 border-sky-300 text-sky-800 shadow-2xs'
+                                    : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'
+                                }`}
+                              >
+                                <span className="flex items-center gap-1.5 truncate">
+                                  {isChecked ? (
+                                    <CheckSquare className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                                  ) : (
+                                    <Square className="w-3.5 h-3.5 text-slate-300 shrink-0" />
+                                  )}
+                                  <span className="truncate">MC {mcNum}</span>
+                                </span>
+                                <span
+                                  className={`text-[10px] px-1.5 py-0.5 rounded-md shrink-0 ${
+                                    isChecked ? 'bg-sky-100 text-sky-700' : 'bg-slate-100 text-slate-500'
+                                  }`}
+                                >
+                                  {count}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
+
+              <div className="bg-slate-50 rounded-2xl border border-slate-200/80 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[11px] font-black text-slate-700 uppercase tracking-wider">
+                    Sesiones incluidas ({matchingIndividualPdfSessions.length})
+                  </span>
+                  <span className="text-[10px] font-bold text-sky-700 bg-sky-100/80 px-2.5 py-0.5 rounded-lg border border-sky-200">
+                    MACROCICLO {pdfExportMacro}
+                    {pdfExportMicros.length > 0
+                      ? ` • ${[...pdfExportMicros]
+                          .sort((a, b) => a - b)
+                          .map(m => `MC ${m}`)
+                          .join(', ')}`
+                      : ' • Sin microciclo'}
+                  </span>
+                </div>
+
+                {matchingIndividualPdfSessions.length === 0 ? (
+                  <p className="text-xs text-slate-400 italic py-4 text-center bg-white rounded-xl border border-dashed border-slate-200">
+                    {pdfExportMicros.length === 0
+                      ? 'Selecciona al menos un microciclo para incluir sesiones.'
+                      : `No hay sesiones que coincidan con MACROCICLO ${pdfExportMacro} y los microciclos seleccionados.`}
+                  </p>
+                ) : (
+                  <div className="max-h-44 overflow-y-auto space-y-1.5 pr-1">
+                    {matchingIndividualPdfSessions.map((log, idx) => (
+                      <div
+                        key={log.id || idx}
+                        className="p-2.5 bg-white rounded-xl border border-slate-200/80 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-bold text-slate-900 block truncate">
+                            {log.routine}
+                          </span>
+                          <span className="text-[10px] text-slate-500">
+                            {log.date && log.date.includes('-') ? log.date.split('-').reverse().join('/') : log.date} — {log.weight || '—'}
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-bold text-slate-600 bg-slate-100 px-2 py-0.5 rounded-lg shrink-0">
+                          {log.microcycle || '-'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setShowIndividualPdfModal(false)}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition-colors cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={matchingIndividualPdfSessions.length === 0 || isExportingPdf}
+                  onClick={async () => {
+                    if (matchingIndividualPdfSessions.length === 0) return;
+                    setIsExportingPdf(true);
+                    try {
+                      const sortedMicros = [...pdfExportMicros].sort((a, b) => a - b);
+                      const microLabel =
+                        sortedMicros.length === 1
+                          ? `MICROCICLO_${sortedMicros[0]}`
+                          : `MICROCICLOS_${sortedMicros.join('_')}`;
+                      await exportSessionsToPDF(
+                        matchingIndividualPdfSessions,
+                        `MACROCICLO_${pdfExportMacro}_${microLabel}`
+                      );
+                      setShowIndividualPdfModal(false);
+                    } finally {
+                      setIsExportingPdf(false);
+                    }
+                  }}
+                  className="px-4 py-2 bg-sky-500 hover:bg-sky-600 disabled:bg-slate-200 disabled:text-slate-400 text-white font-bold text-xs rounded-xl shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  {isExportingPdf ? 'Generando PDF...' : 'Descargar PDF'}
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
